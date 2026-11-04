@@ -2171,10 +2171,12 @@ def _swept_region(old_rings, new_rings):
     if not tris:
         return None
     polys = shapely.polygons(np.concatenate(tris))
-    polys = polys[shapely.area(polys) > 0]
+    # Drop numerically degenerate triangles (stationary markers) and snap the
+    # union so the swept region is always valid overlay input.
+    polys = polys[shapely.area(polys) > 1e-10]
     if len(polys) == 0:
         return None
-    return shapely.union_all(polys)
+    return shapely.union_all(polys, grid_size=_marker_topology.OVERLAY_GRID_M)
 
 
 def _outer_hull_from_oriented_linework(

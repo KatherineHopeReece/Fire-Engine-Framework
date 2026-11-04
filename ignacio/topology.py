@@ -25,7 +25,7 @@ geometric references and consider a more sophisticated front-tracing method.
 
 Recommended coordinate reference system: projected metric CRS (metres).
 
-Requires: numpy, shapely (Shapely 1.8+ or 2.x).
+Requires: numpy, shapely 2.x (grid-snapped OverlayNG unions).
 """
 from __future__ import annotations
 
@@ -37,6 +37,7 @@ from typing import Literal, Sequence
 from uuid import uuid4
 
 import numpy as np
+import shapely
 from shapely.geometry import LineString, Polygon
 from shapely.geometry.polygon import orient
 from shapely.ops import polygonize_full, unary_union
@@ -44,6 +45,22 @@ from shapely.ops import polygonize_full, unary_union
 logger = logging.getLogger(__name__)
 
 Ring = tuple[np.ndarray, np.ndarray]
+
+
+# Snap-rounding grid (m) for burned-geometry overlays. Plain unary_union on
+# UTM-scale coordinates can return invalid output ("nested shells") when a
+# swept sliver is ~1e-19 m^2; snap-rounded OverlayNG always returns valid
+# geometry. 1 um changes burned area by well under 1e-4 m^2.
+OVERLAY_GRID_M = 1e-6
+
+
+def _robust_union(geoms):
+    geoms = [g for g in geoms if g is not None and not g.is_empty]
+    return shapely.union_all(geoms, grid_size=OVERLAY_GRID_M)
+
+
+def _robust_difference(a, b):
+    return shapely.difference(a, b, grid_size=OVERLAY_GRID_M)
 
 
 class MarkerTopologyError(ValueError):
@@ -178,7 +195,8 @@ def _densify_boundary(boundary, spacing: float, min_vertices: int,
 
 def _save_diagnostic(rings: Sequence[Ring], debug_dir: str,
                      message: str, *, time_min: float | None,
-                     linework=None, previous_geometry=None) -> Path:
+                     linework=None, previous_geometry=None,
+                     extra_geometries=None) -> Path:
     folder = Path(debug_dir)
     folder.mkdir(parents=True, exist_ok=True)
     stem = f"topology_{uuid4().hex[:10]}"
@@ -187,6 +205,9 @@ def _save_diagnostic(rings: Sequence[Ring], debug_dir: str,
     if previous_geometry is not None:
         (folder / f"{stem}_previous.wkt").write_text(
             previous_geometry.wkt, encoding="utf-8")
+    for name, geom in (extra_geometries or {}).items():
+        if geom is not None:
+            (folder / f"{stem}_{name}.wkt").write_text(geom.wkt, encoding="utf-8")
     for i, (x, y) in enumerate(rings):
         xy = np.column_stack((x, y))
         (folder / f"{stem}_input_{i}.wkt").write_text(
@@ -329,18 +350,18 @@ def reconstruct_front_topology(
                 "orientation and inspect self-crossing loops."
             )
 
-        candidate = unary_union(selected)
+        candidate = _robust_union(selected)
         swept_added_area = 0.0
         if swept_geometry is not None and not swept_geometry.is_empty:
             # Barber's "burned on both sides" rule: a face the markers swept
             # across is burned even if its winding number is 0 (an inverted
             # merger-cusp loop). Genuine islands are never swept and survive.
-            swept_added_area = float(swept_geometry.difference(candidate).area)
-            candidate = unary_union([candidate, swept_geometry])
+            swept_added_area = float(_robust_difference(swept_geometry, candidate).area)
+            candidate = _robust_union([candidate, swept_geometry])
         lost_area = 0.0
         if previous_geometry is not None and not previous_geometry.is_empty:
-            lost_area = float(previous_geometry.difference(candidate).area)
-            candidate = unary_union([candidate, previous_geometry])
+            lost_area = float(_robust_difference(previous_geometry, candidate).area)
+            candidate = _robust_union([candidate, previous_geometry])
 
         # Fill output holes below min_hole_area before barrier clipping, so a
         # genuine non-fuel hole is cut back out by the barrier difference.
@@ -357,7 +378,7 @@ def reconstruct_front_topology(
                     keep.append(interior)
             filled.append(Polygon(poly.exterior, keep))
         if pruned_output_holes:
-            candidate = unary_union(filled)
+            candidate = _robust_union(filled)
 
         masked_area = 0.0
         if barrier_geometry is not None and not barrier_geometry.is_empty:
@@ -370,7 +391,7 @@ def reconstruct_front_topology(
                         "non-burnable barrier. Correct the accepted state first."
                     )
             masked_area = float(candidate.intersection(barrier_geometry).area)
-            candidate = candidate.difference(barrier_geometry)
+            candidate = _robust_difference(candidate, barrier_geometry)
 
         if candidate.is_empty or not candidate.is_valid:
             raise MarkerTopologyError("Reconstructed burned geometry is empty or invalid")
@@ -382,6 +403,10 @@ def reconstruct_front_topology(
         boundaries: list[TopologyBoundary] = []
         fixed_barrier_holes = 0
         for part_id, part in enumerate(parts):
+            # Overlay noise leaves micrometre segments that fold into cut
+            # edges after the next advection; drop them, keep real corners.
+            part = shapely.simplify(part, 1e-3 * float(spacing),
+                                    preserve_topology=True)
             part = orient(part, sign=1.0)
             x, y = _densify_boundary(part.exterior, spacing, n_vertices,
                                      max_vertices)
@@ -414,7 +439,8 @@ def reconstruct_front_topology(
         geometry_changed = (
             n_self_cross > 0 or n_pair_cross > 0 or
             expected_active_count != len(clean) or
-            lost_area > max(1e-8, candidate.area * 1e-10) or
+            lost_area > max(1e-8, candidate.area * 1e-10,
+                            OVERLAY_GRID_M * candidate.length) or
             masked_area > 1e-8 or
             pruned_input_holes > 0 or pruned_output_holes > 0
         )
@@ -450,7 +476,9 @@ def reconstruct_front_topology(
     except MarkerTopologyError as exc:
         path = _save_diagnostic(clean, debug_dir, str(exc),
                                 time_min=time_min, linework=noded,
-                                previous_geometry=previous_geometry)
+                                previous_geometry=previous_geometry,
+                                extra_geometries={"swept": swept_geometry,
+                                                  "barrier": barrier_geometry})
         raise MarkerTopologyError(f"{exc} [diagnostics: {path}]") from exc
 
 
