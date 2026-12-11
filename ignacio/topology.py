@@ -38,7 +38,7 @@ from uuid import uuid4
 
 import numpy as np
 import shapely
-from shapely.geometry import LineString, Polygon
+from shapely.geometry import LineString, Point, Polygon
 from shapely.errors import GEOSException
 from shapely.geometry.polygon import orient
 from shapely.ops import polygonize_full, unary_union
@@ -173,6 +173,34 @@ def _check_reachable_components(previous_geometry, candidate, *,
             'with previously burned ground; possible barrier jump'
         )
     return 0
+
+
+def _keep_seeded_parts(parts, seed_points, *, tolerance_m: float = 1e-6):
+    """Keep the initial burned pieces that contain an ignition point.
+
+    Used at t = 0 only, when clipping a starting ring against non-fuel splits
+    it: the piece around the ignition is the fire, a sliver beyond water or
+    rock is not. Returns (kept_parts, union, n_dropped, dropped_area_m2).
+    Raises MarkerTopologyError if a seed lies in no piece (an ignition on
+    non-fuel), since dropping its fire silently would hide an input error.
+    """
+    seeds = [Point(float(x), float(y)) for x, y in seed_points]
+    if not seeds:
+        raise MarkerTopologyError("seed_points is empty")
+    kept, dropped_area = [], 0.0
+    for part in parts:
+        if any(part.distance(seed) <= tolerance_m for seed in seeds):
+            kept.append(part)
+        else:
+            dropped_area += float(part.area)
+    for seed in seeds:
+        if not any(part.distance(seed) <= tolerance_m for part in kept):
+            raise MarkerTopologyError(
+                f"Ignition at ({seed.x:.3f}, {seed.y:.3f}) lies on a "
+                "non-burnable cell: no burned piece contains it. Move the "
+                "ignition onto fuel."
+            )
+    return kept, _robust_union(kept), len(parts) - len(kept), dropped_area
 
 
 class MarkerTopologyError(ValueError):
@@ -390,6 +418,7 @@ def reconstruct_front_topology(
     debug_dir: str = "marker_topology_debug",
     max_vertices: int = 20000,
     min_hole_area: float | None = None,
+    seed_points=None,
 ) -> TopologyResult:
     """Classify and reconstruct fire-front topology from directed linework.
 
@@ -427,6 +456,14 @@ def reconstruct_front_topology(
         Default ``spacing**2``. A pocket left at a merger neck shrinks every
         step while keeping its marker count, until its markers fold over each
         other and the noded graph can no longer be polygonized.
+    seed_points : sequence of (x, y) | None
+        Ignition locations, used only for the initial reconstruction (no
+        ``previous_geometry``). If barrier clipping cuts a starting ring into
+        more pieces than there are exterior rings, the pieces containing a
+        seed are kept and the pieces stranded across the barrier are dropped:
+        fire cannot start on the far side of non-fuel. Every seed must lie in
+        a kept piece, so an ignition on non-fuel still fails. Without seeds
+        such a split is refused, as before.
 
     Returns
     -------
@@ -602,6 +639,8 @@ def reconstruct_front_topology(
         # a barrier jump: a real jump leaves a component on the scale of the
         # marker spacing. Drop them; anything larger still fails below.
         dropped_fragments = 0
+        dropped_unseeded = 0
+        dropped_unseeded_area = 0.0
         if previous_geometry is not None and not previous_geometry.is_empty:
             min_fragment_area = 1e-3 * float(spacing) ** 2
             kept = []
@@ -625,11 +664,15 @@ def reconstruct_front_topology(
             # exteriors are allowed to remain disconnected.
             original_exteriors = sum(signed_area(*r) > 0 for r in clean)
             if len(parts) > original_exteriors:
-                raise MarkerTopologyError(
-                    'Barrier clipping split a candidate into more disconnected '
-                    'fires than the supplied exterior seeds; refusing an '
-                    'unseeded ignition across a barrier'
-                )
+                if seed_points is None:
+                    raise MarkerTopologyError(
+                        'Barrier clipping split a candidate into more '
+                        'disconnected fires than the supplied exterior seeds; '
+                        'refusing an unseeded ignition across a barrier'
+                    )
+                parts, candidate, dropped_unseeded, dropped_unseeded_area = (
+                    _keep_seeded_parts(parts, seed_points))
+
 
         boundaries: list[TopologyBoundary] = []
         obstacle_contact_length = 0.0
@@ -692,7 +735,7 @@ def reconstruct_front_topology(
                             OVERLAY_GRID_M * candidate.length) or
             masked_area > 1e-8 or
             pruned_input_holes > 0 or pruned_output_holes > 0 or
-            dropped_fragments > 0 or
+            dropped_fragments > 0 or dropped_unseeded > 0 or
             # Spiked input rings must not be handed back as moving markers.
             removed_spikes > 0
         )
@@ -722,6 +765,8 @@ def reconstruct_front_topology(
                 "swept_added_area_m2": float(swept_added_area),
                 "dropped_swept_debris": int(dropped_swept_debris),
                 "dropped_detached_fragments": int(dropped_fragments),
+                "dropped_unseeded_parts": int(dropped_unseeded),
+                "dropped_unseeded_area_m2": float(dropped_unseeded_area),
                 "pruned_holes": int(pruned_input_holes + pruned_output_holes),
                 "pruned_hole_area_m2": float(pruned_hole_area),
                 "removed_spikes": int(removed_spikes),
@@ -754,6 +799,7 @@ def _outer_hull_from_oriented_linework(
     barrier_geometry=None,
     time_min: float | None = None,
     debug_dir: str = "marker_topology_debug",
+    seed_points=None,
 ):
     """Compatibility entry point matching the revised ignacio/spread.py.
 
@@ -766,6 +812,7 @@ def _outer_hull_from_oriented_linework(
         barrier_geometry=barrier_geometry,
         time_min=time_min,
         debug_dir=debug_dir,
+        seed_points=seed_points,
     )
     if result.info["topology_changed"]:
         moving_rings = result.active_rings

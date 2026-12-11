@@ -2851,6 +2851,7 @@ def _outer_hull_from_oriented_linework(
     rings, spacing, n_vertices, *, previous_geometry=None,
     swept_geometry=None,
     barrier_geometry=None, time_min=None, debug_dir="marker_topology_debug",
+    seed_points=None,
 ):
     """Compatibility wrapper around :mod:`ignacio.topology`.
 
@@ -2872,6 +2873,7 @@ def _outer_hull_from_oriented_linework(
         barrier_geometry=barrier_geometry,
         time_min=time_min,
         debug_dir=debug_dir,
+        seed_points=seed_points,
     )
 
 
@@ -2948,7 +2950,15 @@ def _simulate_multiple_ignitions(
     if outer_hull:
         rings, burned_geometry, topo_info = _outer_hull_from_oriented_linework(
             rings, spacing, n_vertices, barrier_geometry=barrier_geometry,
-            time_min=0.0, debug_dir=barrier_debug_dir)
+            time_min=0.0, debug_dir=barrier_debug_dir,
+            # A start circle cut by non-fuel keeps only the ignition's side.
+            seed_points=points)
+        if topo_info.get('dropped_unseeded_parts'):
+            logger.info(
+                'Initial burn: dropped %d piece(s) (%.1f m2) of start circles '
+                'cut off from their ignition by non-fuel',
+                topo_info['dropped_unseeded_parts'],
+                topo_info['dropped_unseeded_area_m2'])
         if topo_info['fronts_after'] < len(points):
             history.merger_events.append({
                 'time_min': 0.0, 'fronts_before': len(points),
