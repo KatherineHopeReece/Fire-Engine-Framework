@@ -39,6 +39,7 @@ from uuid import uuid4
 import numpy as np
 import shapely
 from shapely.geometry import LineString, Polygon
+from shapely.errors import GEOSException
 from shapely.geometry.polygon import orient
 from shapely.ops import polygonize_full, unary_union
 
@@ -55,12 +56,123 @@ OVERLAY_GRID_M = 1e-6
 
 
 def _robust_union(geoms):
-    geoms = [g for g in geoms if g is not None and not g.is_empty]
-    return shapely.union_all(geoms, grid_size=OVERLAY_GRID_M)
+    """Precision-controlled polygonal union with a double-precision fallback.
+
+    This is also used for the large set of noded fire-front faces. For invalid
+    *candidate* faces, make_valid extracts all polygonal components rather
+    than silently taking a convex hull or discarding interior boundaries.
+    Previously accepted state is validated separately and never auto-repaired.
+    """
+    cleaned = []
+    for geometry in geoms:
+        if geometry is None or geometry.is_empty:
+            continue
+        if not geometry.is_valid:
+            logger.warning('Repairing invalid union input: %s',
+                           shapely.is_valid_reason(geometry))
+            geometry = shapely.make_valid(geometry)
+        cleaned.extend(part for part in _polygon_parts(geometry)
+                       if part.area > 0 and not part.is_empty)
+
+    if not cleaned:
+        return Polygon()
+    try:
+        result = shapely.union_all(cleaned, grid_size=OVERLAY_GRID_M)
+    except GEOSException:
+        logger.warning('Fixed-precision topology union failed; retrying at '
+                       'double precision', exc_info=True)
+        result = shapely.union_all(cleaned, grid_size=0)
+    if not result.is_valid:
+        raise MarkerTopologyError('Topological union returned invalid geometry')
+    return result
 
 
 def _robust_difference(a, b):
-    return shapely.difference(a, b, grid_size=OVERLAY_GRID_M)
+    """Exclude obstacles without silently accepting invalid overlay output."""
+    if a is None or a.is_empty:
+        return Polygon()
+    if b is None or b.is_empty:
+        return a
+    try:
+        result = shapely.difference(a, b, grid_size=OVERLAY_GRID_M)
+    except GEOSException:
+        logger.warning('Fixed-precision topology difference failed; retrying '
+                       'at double precision', exc_info=True)
+        result = shapely.difference(a, b, grid_size=0)
+    if not result.is_valid:
+        raise MarkerTopologyError('Topological difference returned invalid geometry')
+    return result
+
+
+def _robust_intersection(a, b):
+    """Valid polygon intersection with the same precision fallback policy."""
+    if a is None or a.is_empty or b is None or b.is_empty:
+        return Polygon()
+    try:
+        result = shapely.intersection(a, b, grid_size=OVERLAY_GRID_M)
+    except GEOSException:
+        logger.warning('Fixed-precision topology intersection failed; '
+                       'retrying at double precision', exc_info=True)
+        result = shapely.intersection(a, b, grid_size=0)
+    if not result.is_valid:
+        raise MarkerTopologyError('Topological intersection returned invalid geometry')
+    return result
+
+
+def _barrier_overlap_area(geometry, barrier_geometry) -> float:
+    """Return area, not line contact, in prescribed non-burnable polygons."""
+    if (geometry is None or geometry.is_empty or
+            barrier_geometry is None or barrier_geometry.is_empty):
+        return 0.0
+    return float(_robust_intersection(geometry, barrier_geometry).area)
+
+
+def _check_barrier_exclusion(geometry, barrier_geometry, *, phase: str):
+    """Refuse to return a reconstructed burned region containing non-fuel.
+
+    The small area tolerance addresses micrometre-grid roundoff at adjoining
+    edges; boundary contact itself is permitted. The check uses the complete
+    internal polygon, not an exported/masked GeoPackage layer.
+    """
+    if barrier_geometry is None or barrier_geometry.is_empty:
+        return
+    overlap = _barrier_overlap_area(geometry, barrier_geometry)
+    # At 1e-6 m snap precision, boundary round-off may enclose very thin
+    # ribbons. Report overlap and refuse physically meaningful penetration.
+    tolerance = max(1e-8, 1e-9 * float(geometry.area),
+                    OVERLAY_GRID_M * float(geometry.length))
+    if overlap > tolerance:
+        raise MarkerTopologyError(
+            f'{phase}: reconstructed burn overlaps non-fuel by '
+            f'{overlap:.8g} m2 (tolerance {tolerance:.8g} m2)'
+        )
+
+
+def _check_reachable_components(previous_geometry, candidate, *,
+                                tolerance_m2: float = 1e-8) -> int:
+    """Reject newly disconnected burn islands without an existing fire seed.
+
+    When earlier burned area exists, every new burned component must share
+    area with at least one old component. This is a necessary, not sufficient,
+    propagation test: a fast jump around a barrier within a single *connected*
+    candidate still requires swept-path checks in spread.py.
+    Initial multi-ignitions are exempt because there is no earlier geometry.
+    """
+    if previous_geometry is None or previous_geometry.is_empty:
+        return 0
+    disconnected = 0
+    for part in _polygon_parts(candidate):
+        shared = _robust_intersection(part, previous_geometry)
+        # A purely point-like or edge-only contact does not demonstrate
+        # a physically connected area-growing front.
+        if shared.area <= tolerance_m2:
+            disconnected += 1
+    if disconnected:
+        raise MarkerTopologyError(
+            f'{disconnected} newly burned component(s) have no area overlap '
+            'with previously burned ground; possible barrier jump'
+        )
+    return 0
 
 
 class MarkerTopologyError(ValueError):
@@ -129,6 +241,54 @@ def _clean_ring(ring: Ring) -> Ring:
     return x.copy(), y.copy()
 
 
+def _remove_spikes(ring: Ring, spacing: float, *,
+                   max_turn_deg: float = 170.0,
+                   max_leg_fraction: float = 0.1) -> tuple[Ring, int, float]:
+    """Remove zero-area fold-backs ("spikes") from a marker ring.
+
+    A spike is a marker where the ring turns back on itself by more than
+    ``max_turn_deg`` and both adjoining edges are shorter than
+    ``max_leg_fraction * spacing``. It arises when markers on
+    micrometre-long edges get garbage tangents and step backwards. The
+    out-and-back linework encloses no area, but polygonize_full reports it
+    as dangling or cut linework and reconstruction refuses the step.
+
+    Removing a spike vertex deletes a triangle of area at most
+    0.5 * l1 * l2 * sin(180 deg - max_turn_deg), i.e. under 4e-3 m^2 for
+    2 m spacing, and previously burned ground is restored by the union with
+    previous_geometry anyway. Returns (ring, removed_count, abs_area_change).
+    """
+    x, y = (np.asarray(a, dtype=float).copy() for a in ring)
+    max_leg = max_leg_fraction * float(spacing)
+    cos_limit = np.cos(np.radians(max_turn_deg))
+    area0 = signed_area(x, y)
+    removed = 0
+    while len(x) > 4:
+        ax, ay = x - np.roll(x, 1), y - np.roll(y, 1)
+        bx, by = np.roll(x, -1) - x, np.roll(y, -1) - y
+        la, lb = np.hypot(ax, ay), np.hypot(bx, by)
+        cos_turn = (ax * bx + ay * by) / np.maximum(la * lb, 1e-300)
+        spike = (cos_turn < cos_limit) & (la < max_leg) & (lb < max_leg)
+        if not spike.any():
+            break
+        # Remove at most every other vertex of a run of spikes per pass,
+        # so neighbours are re-evaluated against the new geometry.
+        idx = np.flatnonzero(spike)
+        drop = [idx[0]]
+        for i in idx[1:]:
+            if i - drop[-1] > 1:
+                drop.append(i)
+        if len(drop) > 1 and drop[0] == 0 and drop[-1] == len(x) - 1:
+            drop.pop()  # ring wraps: first and last are neighbours
+        if len(x) - len(drop) < 4:
+            break
+        keep = np.ones(len(x), dtype=bool)
+        keep[drop] = False
+        x, y = x[keep], y[keep]
+        removed += len(drop)
+    return (x, y), removed, abs(signed_area(x, y) - area0)
+
+
 def winding_number(px: float, py: float, ring: Ring) -> int:
     """Signed winding count around a point; CCW = +1, CW = -1.
 
@@ -143,7 +303,7 @@ def winding_number(px: float, py: float, ring: Ring) -> int:
 
 
 def _polygon_parts(geom) -> list[Polygon]:
-    if geom.is_empty:
+    if geom is None or geom.is_empty:
         return []
     if geom.geom_type == "Polygon":
         return [geom]
@@ -252,10 +412,15 @@ def reconstruct_front_topology(
         loops (Barber et al. 2009, Fig. 9) while keeping true unburned
         islands (Fig. 10). Omit when marker identity is not preserved.
     barrier_geometry : Polygon | MultiPolygon | None
-        Optional non-fuel mask for geometric clipping only. This does NOT
-        resolve swept marker paths or prevent jumping across barriers.
-        Holes entirely covered by the barrier are labeled fixed and excluded
-        from the returned active marker rings; mixed holes are rejected.
+        Prescribed non-burnable mask used to clip the INTERNAL candidate fire
+        geometry, not only exported boundaries. Clipped exterior boundaries
+        are rebuilt along obstacle edges without crossing obstacle interiors.
+        Holes entirely covered by barriers are fixed and excluded from moving
+        marker rings. Mixed barrier/burnable holes are APPROXIMATED as
+        ordinary active holes: spread.py's barrier limiters hold the markers
+        on barrier faces, so only the fuel edge burns inwards. A
+        segment-level solver with frozen face segments would be exact.
+        Marker path and pre-topology segment constraints remain in spread.py.
     min_hole_area : float | None
         Unburned islands smaller than this (m^2) are treated as burned out:
         tiny CW input rings are dropped and tiny output holes are filled.
@@ -293,8 +458,13 @@ def reconstruct_front_topology(
     clean = []
     pruned_input_holes = 0
     pruned_hole_area = 0.0
+    removed_spikes = 0
+    spike_area_change = 0.0
     for ring in rings:
+        ring, n_spikes, spike_area = _remove_spikes(_clean_ring(ring), spacing)
         ring = _clean_ring(ring)
+        removed_spikes += n_spikes
+        spike_area_change += spike_area
         area = signed_area(*ring)
         if area < 0 and -area < min_hole_area:
             # A collapsing unburned pocket: let the enclosing exterior burn it.
@@ -352,12 +522,34 @@ def reconstruct_front_topology(
 
         candidate = _robust_union(selected)
         swept_added_area = 0.0
+        dropped_swept_debris = 0
         if swept_geometry is not None and not swept_geometry.is_empty:
             # Barber's "burned on both sides" rule: a face the markers swept
             # across is burned even if its winding number is 0 (an inverted
             # merger-cusp loop). Genuine islands are never swept and survive.
-            swept_added_area = float(_robust_difference(swept_geometry, candidate).area)
-            candidate = _robust_union([candidate, swept_geometry])
+            # Apply the obstacle mask before this union so that a swept edge
+            # cannot make a barrier cell internally burned.
+            admissible_swept = _robust_difference(swept_geometry, barrier_geometry)
+            # The swept rule fills folded-over loops, which always touch the
+            # front. A swept part touching neither the candidate nor the
+            # previous burn, or with no real area, is snap-rounding debris
+            # from near-degenerate triangles; keeping it creates a detached
+            # "burned" speck that fails the reachability check below.
+            kept_parts = []
+            for part in _polygon_parts(admissible_swept):
+                if part.area <= 1e-8:
+                    dropped_swept_debris += 1
+                elif part.intersects(candidate) or (
+                        previous_geometry is not None
+                        and not previous_geometry.is_empty
+                        and part.intersects(previous_geometry)):
+                    kept_parts.append(part)
+                else:
+                    dropped_swept_debris += 1
+            admissible_swept = _robust_union(kept_parts)
+            swept_added_area = float(_robust_difference(admissible_swept,
+                                                       candidate).area)
+            candidate = _robust_union([candidate, admissible_swept])
         lost_area = 0.0
         if previous_geometry is not None and not previous_geometry.is_empty:
             lost_area = float(_robust_difference(previous_geometry, candidate).area)
@@ -384,14 +576,20 @@ def reconstruct_front_topology(
         if barrier_geometry is not None and not barrier_geometry.is_empty:
             # A mismatch here would break the burned-area monotonicity claim.
             if previous_geometry is not None and not previous_geometry.is_empty:
-                prior_inside = previous_geometry.intersection(barrier_geometry).area
-                if prior_inside > max(1e-8, previous_geometry.area * 1e-10):
+                prior_inside = _barrier_overlap_area(previous_geometry,
+                                                     barrier_geometry)
+                # Snap-rounding to OVERLAY_GRID_M can leave slivers up to one
+                # grid unit wide along barrier faces; that is not a crossing.
+                snap_tol = OVERLAY_GRID_M * float(previous_geometry.length)
+                if prior_inside > max(1e-8, previous_geometry.area * 1e-10, snap_tol):
                     raise MarkerTopologyError(
                         "Previously burned geometry intersects a prescribed "
                         "non-burnable barrier. Correct the accepted state first."
                     )
-            masked_area = float(candidate.intersection(barrier_geometry).area)
+            masked_area = _barrier_overlap_area(candidate, barrier_geometry)
             candidate = _robust_difference(candidate, barrier_geometry)
+            _check_barrier_exclusion(candidate, barrier_geometry,
+                                     phase='final topology clipping')
 
         if candidate.is_empty or not candidate.is_valid:
             raise MarkerTopologyError("Reconstructed burned geometry is empty or invalid")
@@ -399,14 +597,60 @@ def reconstruct_front_topology(
                        key=lambda p: (-p.area, p.centroid.x, p.centroid.y))
         if not parts:
             raise MarkerTopologyError("Burned result has no polygonal area")
+        # Detached specks far below marker resolution (a few-cm loop of the
+        # ring at a barrier face, overlay slivers) are numerical debris, not
+        # a barrier jump: a real jump leaves a component on the scale of the
+        # marker spacing. Drop them; anything larger still fails below.
+        dropped_fragments = 0
+        if previous_geometry is not None and not previous_geometry.is_empty:
+            min_fragment_area = 1e-3 * float(spacing) ** 2
+            kept = []
+            for part in parts:
+                if (part.area < min_fragment_area and
+                        _robust_intersection(part, previous_geometry).area <= 1e-8):
+                    dropped_fragments += 1
+                else:
+                    kept.append(part)
+            if dropped_fragments:
+                if not kept:
+                    raise MarkerTopologyError("Only sub-resolution fragments remain")
+                parts = kept
+                candidate = _robust_union(parts)
+        # Refuse disconnected fire islands created by clipping a candidate
+        # across an obstacle. Already-seeded separate ignitions remain valid.
+        _check_reachable_components(previous_geometry, candidate)
+        if previous_geometry is None or previous_geometry.is_empty:
+            # One newly supplied exterior cannot create two fires on opposite
+            # sides of a non-burnable wall. Separately supplied ignition
+            # exteriors are allowed to remain disconnected.
+            original_exteriors = sum(signed_area(*r) > 0 for r in clean)
+            if len(parts) > original_exteriors:
+                raise MarkerTopologyError(
+                    'Barrier clipping split a candidate into more disconnected '
+                    'fires than the supplied exterior seeds; refusing an '
+                    'unseeded ignition across a barrier'
+                )
 
         boundaries: list[TopologyBoundary] = []
+        obstacle_contact_length = 0.0
         fixed_barrier_holes = 0
+        mixed_barrier_holes = 0
         for part_id, part in enumerate(parts):
             # Overlay noise leaves micrometre segments that fold into cut
             # edges after the next advection; drop them, keep real corners.
-            part = shapely.simplify(part, 1e-3 * float(spacing),
-                                    preserve_topology=True)
+            # IMPORTANT: do not simplify obstacle-adjacent geometry: even a
+            # topologically valid simplification can cut across a raster cell
+            # corner, so preserve the exact clipped barrier detour instead.
+            touching_barrier = (barrier_geometry is not None and
+                                not barrier_geometry.is_empty and
+                                part.boundary.intersects(barrier_geometry))
+            if not touching_barrier:
+                part = shapely.simplify(part, 1e-3 * float(spacing),
+                                        preserve_topology=True)
+            else:
+                obstacle_contact_length += float(
+                    part.boundary.intersection(barrier_geometry.boundary).length
+                )
             part = orient(part, sign=1.0)
             x, y = _densify_boundary(part.exterior, spacing, n_vertices,
                                      max_vertices)
@@ -418,15 +662,20 @@ def reconstruct_front_topology(
                 role: Literal["hole", "fixed_barrier"] = "hole"
                 active = True
                 if barrier_geometry is not None and hole_poly.area > 0:
-                    ratio = hole_poly.intersection(barrier_geometry).area / hole_poly.area
+                    ratio = _barrier_overlap_area(hole_poly, barrier_geometry) / hole_poly.area
                     if ratio > 1.0 - 1e-8:
                         role, active = "fixed_barrier", False
                         fixed_barrier_holes += 1
                     elif ratio > 1e-8:
-                        raise MarkerTopologyError(
-                            "Interior hole contains mixed burnable and non-fuel "
-                            "land; classify/resolve this boundary before advancing."
-                        )
+                        # Barrier plus unburned fuel (e.g. the sheltered
+                        # pocket behind a square the fire has closed around).
+                        # APPROXIMATION: evolve it as an ordinary active hole.
+                        # Its markers on barrier faces cannot advance because
+                        # spread.py's barrier limiters stop them, so only the
+                        # fuel edge burns inwards. Once the pocket burns out
+                        # the hole is pure barrier and becomes fixed_barrier.
+                        # Those face segments are not formally frozen.
+                        mixed_barrier_holes += 1
                 hx, hy = _densify_boundary(interior, spacing, n_vertices,
                                            max_vertices)
                 if signed_area(hx, hy) >= 0:
@@ -442,7 +691,10 @@ def reconstruct_front_topology(
             lost_area > max(1e-8, candidate.area * 1e-10,
                             OVERLAY_GRID_M * candidate.length) or
             masked_area > 1e-8 or
-            pruned_input_holes > 0 or pruned_output_holes > 0
+            pruned_input_holes > 0 or pruned_output_holes > 0 or
+            dropped_fragments > 0 or
+            # Spiked input rings must not be handed back as moving markers.
+            removed_spikes > 0
         )
 
         # If there was no topology event and no clipping, leave original
@@ -465,15 +717,25 @@ def reconstruct_front_topology(
                 "fronts_after": len(parts),
                 "holes_after": actual_holes,
                 "fixed_barrier_holes": fixed_barrier_holes,
+                "mixed_barrier_holes": mixed_barrier_holes,
                 "recovered_burned_area_m2": float(lost_area),
                 "swept_added_area_m2": float(swept_added_area),
+                "dropped_swept_debris": int(dropped_swept_debris),
+                "dropped_detached_fragments": int(dropped_fragments),
                 "pruned_holes": int(pruned_input_holes + pruned_output_holes),
                 "pruned_hole_area_m2": float(pruned_hole_area),
+                "removed_spikes": int(removed_spikes),
+                "spike_area_change_m2": float(spike_area_change),
                 "masked_nonfuel_area_m2": float(masked_area),
+                "barrier_contact_length_m": float(obstacle_contact_length),
+                "barrier_overlap_after_m2": float(
+                    _barrier_overlap_area(candidate, barrier_geometry)),
+                "reachability_checked": bool(previous_geometry is not None and
+                                             not previous_geometry.is_empty),
                 "topology_changed": bool(geometry_changed),
             },
         )
-    except MarkerTopologyError as exc:
+    except (MarkerTopologyError, GEOSException) as exc:
         path = _save_diagnostic(clean, debug_dir, str(exc),
                                 time_min=time_min, linework=noded,
                                 previous_geometry=previous_geometry,

@@ -907,6 +907,72 @@ class SimulationResults:
 
 
 # =============================================================================
+# Fuel-break rasterization aligned to the IGNACIO parameter grid
+# =============================================================================
+
+
+def _rasterize_fuel_break_geometries(
+    fuel_break_gdf: gpd.GeoDataFrame,
+    x_coords: np.ndarray,
+    y_coords: np.ndarray,
+    ny: int,
+    nx: int,
+    *,
+    all_touched: bool = False,
+) -> np.ndarray:
+    """Rasterize a vector fuel-break layer to the terrain's cell-centre grid.
+
+    Uses rasterio.features.rasterize directly rather than IGNACIO's legacy
+    rasterize_geometries wrapper (whose accepted keyword arguments differ).
+    The signed dy supports the north-up, descending-y DEM used by IGNACIO.
+    Returns a uint8 grid containing 1 for covered cells and 0 otherwise.
+
+    This function makes *no* changes to spread or fuel-break treatments.
+    """
+    from affine import Affine
+    from rasterio.features import rasterize
+
+    x = np.asarray(x_coords, dtype=float)
+    y = np.asarray(y_coords, dtype=float)
+    if nx < 2 or ny < 2 or x.shape != (nx,) or y.shape != (ny,):
+        raise ValueError("Fuel-break rasterization requires 1-D x/y cell-centre coordinates")
+    if not np.isfinite(x).all() or not np.isfinite(y).all():
+        raise ValueError("Terrain grid coordinates contain non-finite values")
+
+    dx = float(x[1] - x[0])
+    dy = float(y[1] - y[0])
+    if (dx == 0.0 or dy == 0.0
+            or not np.allclose(np.diff(x), dx, rtol=1e-7, atol=1e-9)
+            or not np.allclose(np.diff(y), dy, rtol=1e-7, atol=1e-9)):
+        raise ValueError("Fuel-break rasterization requires a uniformly spaced grid")
+
+    if fuel_break_gdf is None or fuel_break_gdf.empty:
+        raise ValueError("Enabled fuel-break vector layer is empty")
+    shapes = []
+    for i, geom in enumerate(fuel_break_gdf.geometry):
+        if geom is None or geom.is_empty:
+            raise ValueError(f"Fuel-break feature {i} has missing/empty geometry")
+        if not geom.is_valid:
+            raise ValueError(f"Fuel-break feature {i} has invalid geometry")
+        shapes.append((geom, 1))
+
+    # x/y are cell centres; rasterio's transform locates the upper-left
+    # *corner* of pixel (0, 0). Preserve the sign of dy for north-up rasters.
+    transform = Affine.translation(
+        float(x[0] - dx / 2.0), float(y[0] - dy / 2.0)
+    ) * Affine.scale(dx, dy)
+
+    return rasterize(
+        shapes,
+        out_shape=(int(ny), int(nx)),
+        transform=transform,
+        fill=0,
+        dtype="uint8",
+        all_touched=bool(all_touched),
+    )
+
+
+# =============================================================================
 # Parameter Grid Building
 # =============================================================================
 
@@ -1115,17 +1181,23 @@ def build_parameter_grid(
                         else:
                             fuel_break_gdf.geometry = fuel_break_gdf.geometry.buffer(fb_cfg.buffer_m)
 
-                    # Rasterize to match terrain grid
+                    # Rasterize to the *same* 2-D cell centres used by the
+                    # ROS/BROS/FROS grids, using rasterio's supported API.
                     logger.info(f"Rasterizing {len(fuel_break_gdf)} fuel break features (break {fb_idx})")
-                    fuel_break_grid = rasterize_geometries(
+                    fuel_break_grid = _rasterize_fuel_break_geometries(
                         fuel_break_gdf,
-                        reference=terrain.dem,
-                        value=1,
-                        fill=0,
-                        dtype="uint8",
+                        x_coords=x_coords,
+                        y_coords=y_coords,
+                        ny=ny,
+                        nx=nx,
                         all_touched=fb_cfg.all_touched,
                     )
                     fb_mask = (fuel_break_grid == 1)
+                    logger.info(
+                        "Fuel break %d rasterization covered %d of %d cells (%.2f%%)",
+                        fb_idx, int(fb_mask.sum()), ny * nx,
+                        100.0 * float(fb_mask.sum()) / (ny * nx),
+                    )
 
                 # -------------------------------------------------------------
                 # Apply preserve_non_fuel filter (per break)
@@ -1168,11 +1240,15 @@ def build_parameter_grid(
                     )
 
             except Exception as e:
-                logger.error(f"Failed to load/apply fuel break {fb_idx}: {e}")
-                logger.warning("Continuing simulation without this fuel break")
-                import traceback
-
-                logger.debug(traceback.format_exc())
+                # An enabled zero-ROS break is part of the physical experiment.
+                # Never run the fire solver with that constraint silently absent.
+                logger.exception(
+                    "Failed to load/apply enabled fuel break %d from %s",
+                    fb_idx, fb_cfg.path,
+                )
+                raise RuntimeError(
+                    f"Required fuel break {fb_idx} ({fb_cfg.path}) could not be applied"
+                ) from e
 
         # If no cells ended up in the zero_ros mask, disable it
         if fuel_break_zero_ros_mask is not None and not np.any(fuel_break_zero_ros_mask):
