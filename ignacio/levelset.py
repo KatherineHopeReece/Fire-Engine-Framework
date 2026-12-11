@@ -1706,17 +1706,34 @@ def simulate_fire_spread_levelset(
             reinit_interval > 0
             and (step + 1) % reinit_interval == 0
         ):
-            phi_crop = phi[
+            phi_before = phi[
                 r0_lo:r0_hi,
                 c0_lo:c0_hi,
             ]
 
             phi_crop = reinitialize_phi(
-                phi_crop,
+                phi_before,
                 dx,
                 dy,
                 n_iter=reinit_iters,
                 y_ascending=y_ascending,
+            )
+
+            # Reinitialisation must not move the front. On small or slow fires
+            # (a few cells across, ROS ~ 0) the pseudo-time iterations drift the
+            # zero contour inwards and the fire shrinks. The contour is set by
+            # the nodes on either side of it, so keep those nodes (and every
+            # node's burned/unburned state) as they were; reinitialise the rest.
+            neg = phi_before < 0
+            pad = jnp.pad(neg, 1, mode="edge")
+            interface = (
+                (pad[1:-1, :-2] != neg) | (pad[1:-1, 2:] != neg)
+                | (pad[:-2, 1:-1] != neg) | (pad[2:, 1:-1] != neg)
+            )
+            phi_crop = jnp.where(
+                interface | (neg != (phi_crop < 0)),
+                phi_before,
+                phi_crop,
             )
 
             phi_crop = jnp.where(
