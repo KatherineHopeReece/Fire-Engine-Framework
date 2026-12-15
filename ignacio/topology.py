@@ -419,6 +419,7 @@ def reconstruct_front_topology(
     max_vertices: int = 20000,
     min_hole_area: float | None = None,
     seed_points=None,
+    max_leftover_linework: float | None = None,
 ) -> TopologyResult:
     """Classify and reconstruct fire-front topology from directed linework.
 
@@ -464,6 +465,16 @@ def reconstruct_front_topology(
         fire cannot start on the far side of non-fuel. Every seed must lie in
         a kept piece, so an ignition on non-fuel still fails. Without seeds
         such a split is refused, as before.
+    max_leftover_linework : float | None
+        Total length (m) of dangling/cut/invalid linework that the noded graph
+        may leave out of its faces before the step is refused. Default
+        ``0.01 * spacing``. Snap-rounding near merged fronts can leave a
+        millimetre stub that bounds no face (Jasper 2024: 6.9 mm at 15 m
+        spacing, 28 h in). Such a stub is dropped, the step is flagged as a
+        topology change so markers are rebuilt from the clean faces, and the
+        union with ``previous_geometry`` still forbids unburning. Longer
+        leftovers mean a ring is genuinely missing from the arrangement and
+        still raise.
 
     Returns
     -------
@@ -492,6 +503,9 @@ def reconstruct_front_topology(
 
     if min_hole_area is None:
         min_hole_area = float(spacing) ** 2
+    if max_leftover_linework is None:
+        max_leftover_linework = 0.01 * float(spacing)
+    dropped_linework = 0.0
     clean = []
     pruned_input_holes = 0
     pruned_hole_area = 0.0
@@ -531,14 +545,22 @@ def reconstruct_front_topology(
         if not faces:
             raise MarkerTopologyError("No closed faces after intersection noding")
 
-        # Even a small dangling segment means that a candidate ring was not
-        # faithfully represented in the planar arrangement.
+        # A long dangling segment means that a candidate ring was not
+        # faithfully represented in the planar arrangement. A stub far below
+        # marker resolution is snap-rounding debris: it bounds no face, so
+        # dropping it cannot add burned area (see max_leftover_linework).
         leftovers = float(dangles.length + cuts.length + invalids.length)
-        if leftovers > 1e-8:
+        if leftovers > max_leftover_linework:
             raise MarkerTopologyError(
                 f"Noded graph has {leftovers:.6g} m of dangling/cut/invalid "
-                "linework; refusing to guess a burned region"
+                f"linework (limit {max_leftover_linework:.6g} m); refusing to "
+                "guess a burned region"
             )
+        if leftovers > 1e-8:
+            dropped_linework = leftovers
+            logger.info("t=%s min: dropped %.3g m of leftover linework "
+                        "(limit %.3g m) and rebuilt the front",
+                        time_min, leftovers, max_leftover_linework)
 
         selected = []
         rejected_negative = 0
@@ -737,7 +759,9 @@ def reconstruct_front_topology(
             pruned_input_holes > 0 or pruned_output_holes > 0 or
             dropped_fragments > 0 or dropped_unseeded > 0 or
             # Spiked input rings must not be handed back as moving markers.
-            removed_spikes > 0
+            removed_spikes > 0 or
+            # Nor rings whose noding left a stub outside every face.
+            dropped_linework > 0
         )
 
         # If there was no topology event and no clipping, leave original
@@ -771,6 +795,7 @@ def reconstruct_front_topology(
                 "pruned_hole_area_m2": float(pruned_hole_area),
                 "removed_spikes": int(removed_spikes),
                 "spike_area_change_m2": float(spike_area_change),
+                "dropped_leftover_linework_m": float(dropped_linework),
                 "masked_nonfuel_area_m2": float(masked_area),
                 "barrier_contact_length_m": float(obstacle_contact_length),
                 "barrier_overlap_after_m2": float(

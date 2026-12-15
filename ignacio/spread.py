@@ -2988,6 +2988,7 @@ def _simulate_multiple_ignitions(
     logger.info("Multi-ignition marker run: %d ignitions, %d steps, dt=%.4f min, %s",
                 len(points), n_steps, dt, integrator)
 
+    stalled_since = None
     for step in range(n_steps):
         # Find max velocity across all active rings for topology-safe substeps.
         vmax = 0.0
@@ -2998,8 +2999,27 @@ def _simulate_multiple_ignitions(
                 vx, vy = richards_velocity(x, y, a, b, c, theta)
                 vmax = max(vmax, float(np.max(np.hypot(vx, vy))))
         if vmax < min_ros:
-            logger.info("Fire extinguished at step %d", step)
-            break
+            if step >= param_grid.nt - 1:
+                # No later weather can restart the front.
+                logger.info("Fire extinguished at step %d", step)
+                break
+            # Time-varying weather (e.g. an evening rain shower) can stall
+            # every marker for a while. Hold the front and keep the clock
+            # running instead of ending the fire for good.
+            if stalled_since is None:
+                stalled_since = step
+                logger.info("Front stalled at step %d (all ROS below %.4g m/min); "
+                            "holding until weather allows spread", step, min_ros)
+            if (step + 1) % store_every == 0:
+                _append_front_snapshot(
+                    history, rings, (step + 1) * dt, barrier_geometry,
+                    burned_geometry=burned_geometry if outer_hull else None,
+                    outer_hull=outer_hull)
+            continue
+        if stalled_since is not None:
+            logger.info("Front resumed at step %d after %d stalled step(s)",
+                        step, step - stalled_since)
+            stalled_since = None
 
         # This threshold limits distance travelled by a marker before checking
         # whether fronts have crossed. NEVER silently cap needed substeps.
