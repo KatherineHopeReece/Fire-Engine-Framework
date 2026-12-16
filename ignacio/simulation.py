@@ -98,6 +98,54 @@ def _get_spread_method(sim_config) -> str:
     return canonical
 
 
+def enrich_hourly_fwi(hourly_data: pd.DataFrame, daily_fwi: pd.DataFrame) -> pd.DataFrame:
+    """Give every hourly row an FFMC, BUI and ISI for time-varying spread.
+
+    By default each hour takes its calendar day's (noon) FFMC and BUI, and ISI
+    is computed from that FFMC and the hour's wind speed. A weather file that
+    already carries FFMC or BUI per hour keeps its own finite values: e.g. an
+    hourly FFMC that drops after an evening shower, which the noon value would
+    miss. Files without those columns are enriched exactly as before.
+    """
+    from ignacio.fwi import calculate_isi
+
+    if not {"FFMC", "BUI"} <= set(daily_fwi.columns):
+        return hourly_data
+    hourly_data = hourly_data.copy()
+    daily_dates = pd.to_datetime(daily_fwi["DATE"]).dt.date
+    h_dates = pd.to_datetime(hourly_data["DATE"]).dt.date
+
+    def per_hour(col: str) -> tuple[np.ndarray, int]:
+        daily = h_dates.map(dict(zip(daily_dates, daily_fwi[col]))).to_numpy(float)
+        if col not in hourly_data.columns:
+            return daily, 0
+        supplied = pd.to_numeric(hourly_data[col], errors="coerce").to_numpy(float)
+        keep = np.isfinite(supplied)
+        return np.where(keep, supplied, daily), int(keep.sum())
+
+    hourly_ffmc, n_ffmc = per_hour("FFMC")
+    hourly_bui, n_bui = per_hour("BUI")
+    ws_col = "WIND_SPEED" if "WIND_SPEED" in hourly_data.columns else "WS"
+    hourly_ws = hourly_data[ws_col].to_numpy(float)
+    hourly_isi = np.array([
+        calculate_isi(f, w) if np.isfinite(f) and np.isfinite(w) else np.nan
+        for f, w in zip(hourly_ffmc, hourly_ws)
+    ])
+    hourly_data["FFMC"] = hourly_ffmc
+    hourly_data["BUI"] = hourly_bui
+    hourly_data["ISI"] = hourly_isi
+    if n_ffmc or n_bui:
+        logger.info("Using the weather file's own hourly FFMC for %d and BUI for %d of %d hours",
+                    n_ffmc, n_bui, len(hourly_data))
+    valid = np.isfinite(hourly_isi)
+    if valid.any():
+        logger.info(
+            f"Enriched hourly data with FWI: ISI range {hourly_isi[valid].min():.1f}-{hourly_isi[valid].max():.1f}, "
+            f"mean {hourly_isi[valid].mean():.1f}"
+        )
+    return hourly_data
+
+
 def _max_steps(config: IgnacioConfig) -> int:
     """Ceiling avoids inadvertently dropping a final partial timestep."""
     sim = config.simulation
@@ -1779,41 +1827,12 @@ def run_simulation(config: IgnacioConfig) -> SimulationResults:
         save_fire_weather_list(weather, weather_path)
 
     # Enrich hourly data with FWI indices so time-varying simulation uses
-    # per-hour ISI (from hourly WS + daily FFMC) instead of a static value
+    # per-hour ISI (from hourly WS + FFMC) instead of a static value
     if hourly_data is not None and "DATE" in hourly_data.columns:
-        daily_fwi = weather.records
-        if "FFMC" in daily_fwi.columns and "BUI" in daily_fwi.columns:
-            try:
-                from ignacio.fwi import calculate_isi
-                # Map daily FFMC and BUI to each hour by date
-                date_to_ffmc = dict(zip(
-                    pd.to_datetime(daily_fwi["DATE"]).dt.date,
-                    daily_fwi["FFMC"],
-                ))
-                date_to_bui = dict(zip(
-                    pd.to_datetime(daily_fwi["DATE"]).dt.date,
-                    daily_fwi["BUI"],
-                ))
-                h_dates = pd.to_datetime(hourly_data["DATE"]).dt.date if not hasattr(hourly_data["DATE"].iloc[0], 'date') else hourly_data["DATE"]
-                hourly_data["BUI"] = [date_to_bui.get(d, np.nan) for d in h_dates]
-                # Compute ISI from hourly wind speed + daily FFMC
-                ws_col = "WIND_SPEED" if "WIND_SPEED" in hourly_data.columns else "WS"
-                hourly_ffmc = np.array([date_to_ffmc.get(d, np.nan) for d in h_dates])
-                hourly_ws = hourly_data[ws_col].values.astype(float)
-                hourly_isi = np.array([
-                    calculate_isi(f, w) if np.isfinite(f) and np.isfinite(w) else np.nan
-                    for f, w in zip(hourly_ffmc, hourly_ws)
-                ])
-                hourly_data["ISI"] = hourly_isi
-                hourly_data["FFMC"] = hourly_ffmc
-                valid = np.isfinite(hourly_isi)
-                if valid.any():
-                    logger.info(
-                        f"Enriched hourly data with FWI: ISI range {hourly_isi[valid].min():.1f}-{hourly_isi[valid].max():.1f}, "
-                        f"mean {hourly_isi[valid].mean():.1f}"
-                    )
-            except Exception as e:
-                logger.warning(f"Could not enrich hourly data with FWI: {e}")
+        try:
+            hourly_data = enrich_hourly_fwi(hourly_data, weather.records)
+        except Exception as e:
+            logger.warning(f"Could not enrich hourly data with FWI: {e}")
     
     # Step 3: Generate ignitions
     logger.info("=" * 60)
